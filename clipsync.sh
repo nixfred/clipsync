@@ -41,6 +41,7 @@ fi
 MAC_HOST="${MAC_HOST:-}"                  # ssh host alias of the Mac (required)
 POLL_SECS="${POLL_SECS:-1}"               # seconds between ticks
 OFFLINE_BACKOFF_SECS="${OFFLINE_BACKOFF_SECS:-15}"
+IMG_BACKOFF_SECS="${IMG_BACKOFF_SECS:-60}"  # pause PNG reads this long after one fails
 MAX_BYTES="${MAX_BYTES:-67108864}"        # 64MB — never silently drop a photo
 MAX_EDGE="${MAX_EDGE:-2560}"              # downscale phone photos to this long edge (0 = off)
 TOAST="${TOAST:-1}"                       # notify-send when an image arrives
@@ -53,6 +54,7 @@ IMG_TMP="$STATE_DIR/remote.png"
 LOCAL_IMG_TMP="$STATE_DIR/local.png"
 REMOTE_INFO_CACHE=""
 FURL_PATH_CACHE=""   # furl fingerprint = the file PATH (unique per UC copy), NOT the info length
+IMG_BACKOFF_UNTIL=0  # $SECONDS before which a failed local PNG is not re-requested
 ONLINE=1
 TICKS=0
 
@@ -209,8 +211,17 @@ while :; do
 
     # ---------- 2. Local (Linux) side ----------
     if [[ "${local_types:-}" == *image/png* ]]; then
-        wl-paste --type image/png > "$LOCAL_IMG_TMP" 2>/dev/null || : > "$LOCAL_IMG_TMP"
-        size=$(stat -c%s "$LOCAL_IMG_TMP" 2>/dev/null || echo 0)
+        # The PNG is read in full every tick, so one that will not read (a lazy
+        # offer whose owner aborts, e.g. a gliff remote clipboard) is re-requested
+        # every second, and the owner raises a "paste failed" toast each time.
+        # After a failed or empty read, leave it alone for IMG_BACKOFF_SECS.
+        if (( SECONDS >= IMG_BACKOFF_UNTIL )); then
+            wl-paste --type image/png > "$LOCAL_IMG_TMP" 2>/dev/null || : > "$LOCAL_IMG_TMP"
+            size=$(stat -c%s "$LOCAL_IMG_TMP" 2>/dev/null || echo 0)
+            (( size > 0 )) || IMG_BACKOFF_UNTIL=$(( SECONDS + IMG_BACKOFF_SECS ))
+        else
+            size=0
+        fi
         if (( size > 0 && size <= MAX_BYTES )); then
             local_h=$(hash_stdin < "$LOCAL_IMG_TMP")
             if [[ "$local_h" != "$last" ]]; then
@@ -228,6 +239,7 @@ while :; do
             fi
         fi
     else
+        IMG_BACKOFF_UNTIL=0   # the PNG is gone; the next one gets a fresh try
         local_clip=$(wl-paste --no-newline --type text 2>/dev/null || true)
         if [[ -n "$local_clip" && ${#local_clip} -le $MAX_BYTES ]]; then
             local_h=$(printf %s "$local_clip" | hash_stdin)
