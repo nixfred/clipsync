@@ -12,9 +12,10 @@
 # STRICTLY READ-ONLY: never pbcopy / "set the clipboard", so it can never
 # clobber what you copy on the Mac.
 #
-# UC_PULL_INTERVAL  seconds between reads (default 1.5)
+# UC_PULL_INTERVAL  seconds between reads (default 3; was 1.5 until 2026-11-16:
+#                   2 osascript per tick kept tccd/loginwindow/launchservicesd busy)
 # UC_PULL_DEBUG=1   log each tick's pasteboard summary to /tmp/ucpull.log
-INTERVAL="${UC_PULL_INTERVAL:-1.5}"
+INTERVAL="${UC_PULL_INTERVAL:-3}"
 DEBUG="${UC_PULL_DEBUG:-0}"
 LOG=/tmp/ucpull.log
 
