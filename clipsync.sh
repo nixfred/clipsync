@@ -39,6 +39,10 @@ if [[ -r "$CONFIG" ]]; then
     source "$CONFIG"
 fi
 MAC_HOST="${MAC_HOST:-}"                  # ssh host alias of the Mac (required)
+# 2026-12-07 UTF-8 fix: a bare `ssh mac pbcopy|pbpaste` runs with NO LANG unless this host's ssh
+# sends one (larry's does, vic/gus do not). pbpaste then emits MacRoman/"?" and pbcopy reads UTF-8 as
+# MacRoman, so emoji, em dashes, curly quotes and box-drawing chars arrived mangled. Pin it per command.
+MAC_LOCALE="${MAC_LOCALE:-en_US.UTF-8}"
 POLL_SECS="${POLL_SECS:-1}"               # seconds between ticks
 OFFLINE_BACKOFF_SECS="${OFFLINE_BACKOFF_SECS:-15}"
 IMG_BACKOFF_SECS="${IMG_BACKOFF_SECS:-60}"  # pause PNG reads this long after one fails
@@ -76,9 +80,15 @@ SSH=(ssh -o ConnectTimeout=5 -o BatchMode=yes "$MAC_HOST")
 # Wake user activity only when forwarding a new local copy, so the iPhone
 # can discover the new clipboard. This does not unlock a locked Mac.
 MAC_WAKE="/usr/bin/caffeinate -u -t 1"
-MAC_SET_TEXT="$MAC_WAKE && pbcopy"
+MAC_SET_TEXT="$MAC_WAKE && LC_ALL=$MAC_LOCALE pbcopy"
 MAC_TMP="/tmp/.clipsync.png"
 OSA_INFO="osascript -e 'clipboard info'"
+# 2026-11-16 fnix lag fix: the Mac LaunchAgent com.clipsync.ucpull now runs ~/bin/ucwatch, which
+# publishes NSPasteboard.changeCount to this file (rewritten on change and every 2s). While the
+# count is unchanged and the file is fresh, a tick skips the Mac-side osascript and pbpaste.
+# A stale or missing file (watcher not running) falls back to the old every-tick read.
+MAC_CC_PROBE='f=/tmp/.clipsync.cc; c=$(cat "$f" 2>/dev/null) && m=$(stat -f %m "$f" 2>/dev/null) && echo "$c $m $(date +%s)" || echo none'
+REMOTE_CC_CACHE=""
 OSA_GET_PNG="osascript -e 'the clipboard as «class PNGf»'"
 OSA_FURL_PATH="osascript -e 'POSIX path of (the clipboard as «class furl»)'"
 OSA_SET_PNG="cat > $MAC_TMP && osascript -e \"set the clipboard to (read (POSIX file \\\"$MAC_TMP\\\") as «class PNGf»)\""
@@ -128,6 +138,7 @@ went_offline() {
     ONLINE=0
     REMOTE_INFO_CACHE=""
     FURL_PATH_CACHE=""
+    REMOTE_CC_CACHE=""
     write_status offline "${LAST_DIR:-none}" "${LAST_KIND:-none}" "${LAST_BYTES:-0}"
     sleep "$OFFLINE_BACKOFF_SECS"
 }
@@ -187,9 +198,17 @@ while :; do
     fi
 
     # ---------- 0. Mac fingerprint, once per tick ----------
-    remote_ok=0
-    if remote_info=$("${SSH[@]}" "$OSA_INFO" 2>/dev/null); then
-        mark_online; remote_ok=1
+    remote_ok=0; remote_same=0; remote_cc=""
+    if cc_line=$("${SSH[@]}" "$MAC_CC_PROBE" 2>/dev/null); then
+        read -r cc_val cc_mtime cc_now <<<"$cc_line"
+        if [[ $cc_val =~ ^[0-9]+$ && $cc_mtime =~ ^[0-9]+$ && $cc_now =~ ^[0-9]+$ ]] && (( cc_now - cc_mtime <= 6 )); then
+            remote_cc=$cc_val
+        fi
+        if [[ -n $remote_cc && $remote_cc == "$REMOTE_CC_CACHE" && -n $REMOTE_INFO_CACHE && $last != none ]]; then
+            remote_info=$REMOTE_INFO_CACHE; mark_online; remote_ok=1; remote_same=1
+        elif remote_info=$("${SSH[@]}" "$OSA_INFO" 2>/dev/null); then
+            mark_online; remote_ok=1
+        fi
     fi
 
     # ---------- 1. PHONE-FIRST: a fresh iPhone photo beats any local push ----------
@@ -197,7 +216,7 @@ while :; do
     # iPhone photos (IMG_6829.png, IMG_6830.png) have IDENTICAL lengths, so the
     # info fingerprint cannot tell them apart. Fingerprint on the resolved PATH:
     # every Universal Clipboard copy lands in a fresh per-item UUID folder.
-    if (( remote_ok )) && [[ "$remote_info" == *furl* ]]; then
+    if (( remote_ok && ! remote_same )) && [[ "$remote_info" == *furl* ]]; then
         furl_path=$("${SSH[@]}" "$OSA_FURL_PATH" 2>/dev/null || true)
         if [[ -n "$furl_path" && "$furl_path" != "$FURL_PATH_CACHE" ]]; then
             log "phone furl: ${furl_path##*/}"
@@ -260,7 +279,9 @@ while :; do
     fi
 
     # ---------- 3. Remote (Mac) side ----------
-    if (( remote_ok )); then
+    if (( remote_same )); then
+        :   # Mac pasteboard unchanged since the last full read (ucwatch changeCount)
+    elif (( remote_ok )); then
         if [[ "$remote_info" == *furl* ]]; then
             # Handled in step 1 when fresh; a cached furl is a no-op. Never fall
             # into the text branch: pbpaste on a furl yields the path string.
@@ -293,7 +314,7 @@ while :; do
         else
             FURL_PATH_CACHE=""
             # Text: pbpaste is cheap, hash-compare every tick.
-            if remote_clip=$("${SSH[@]}" pbpaste 2>/dev/null); then
+            if remote_clip=$("${SSH[@]}" "LC_ALL=$MAC_LOCALE pbpaste" 2>/dev/null); then
                 if [[ -n "$remote_clip" && ${#remote_clip} -le $MAX_BYTES ]]; then
                     remote_h=$(printf %s "$remote_clip" | hash_stdin)
                     if [[ "$remote_h" != "$last" ]]; then
@@ -311,6 +332,7 @@ while :; do
                 went_offline
             fi
         fi
+        (( ONLINE )) && REMOTE_CC_CACHE="$remote_cc"   # only after a full, successful read
     else
         went_offline
     fi
