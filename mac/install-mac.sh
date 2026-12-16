@@ -24,28 +24,39 @@ console=$(ssh -n -o BatchMode=yes "$host" 'stat -f %Su /dev/console')
 echo "  home=$remote_home uid=$uid console-user=$console"
 
 if [[ "$mode" == "--uninstall" ]]; then
-    ssh -n "$host" "launchctl bootout gui/$uid/$label 2>/dev/null; rm -f ~/Library/LaunchAgents/$label.plist ~/bin/uc-pull.sh; echo removed"
+    ssh -n "$host" "launchctl bootout gui/$uid/$label 2>/dev/null; rm -f ~/Library/LaunchAgents/$label.plist ~/bin/uc-pull.sh ~/bin/ucwatch ~/bin/ucwatch.swift; echo removed"
     exit 0
+fi
+
+echo "→ installing agent source"
+ssh -n "$host" 'mkdir -p ~/bin ~/Library/LaunchAgents'
+if ssh -n "$host" 'command -v swiftc >/dev/null 2>&1'; then
+    scp -q "$here/ucwatch.swift" "$host:$remote_home/bin/ucwatch.swift"
+    echo "→ compiling ucwatch on $host from source"
+    ssh -n "$host" 'swiftc -O ~/bin/ucwatch.swift -o ~/bin/ucwatch.new && mv -f ~/bin/ucwatch.new ~/bin/ucwatch && chmod +x ~/bin/ucwatch'
+    program="$remote_home/bin/ucwatch"
+    desc="polls NSPasteboard.changeCount every 0.25s, guards writes, materializes on change, read-only"
+else
+    scp -q "$here/uc-pull.sh" "$host:$remote_home/bin/uc-pull.sh"
+    ssh -n "$host" 'chmod +x ~/bin/uc-pull.sh'
+    program="$remote_home/bin/uc-pull.sh"
+    desc="fallback shell poller (install Xcode Command Line Tools for swiftc/ucwatch)"
 fi
 
 # Render the plist locally and scp it. (Never pipe a heredoc through `ssh -n`:
 # -n starves stdin and you get a 0-byte plist.)
 tmp=$(mktemp)
-sed "s|__PROGRAM__|$remote_home/bin/uc-pull.sh|" "$here/com.clipsync.ucpull.plist.template" > "$tmp"
-
-echo "→ copying agent"
-ssh -n "$host" 'mkdir -p ~/bin ~/Library/LaunchAgents'
-scp -q "$here/uc-pull.sh" "$host:$remote_home/bin/uc-pull.sh"
+sed "s|__PROGRAM__|$program|" "$here/com.clipsync.ucpull.plist.template" > "$tmp"
 scp -q "$tmp" "$host:$remote_home/Library/LaunchAgents/$label.plist"
 rm -f "$tmp"
-ssh -n "$host" "chmod +x ~/bin/uc-pull.sh && plutil -lint ~/Library/LaunchAgents/$label.plist >/dev/null"
+ssh -n "$host" "plutil -lint ~/Library/LaunchAgents/$label.plist >/dev/null"
 
 echo "→ (re)loading LaunchAgent in gui/$uid"
 ssh -n "$host" "launchctl bootout gui/$uid/$label 2>/dev/null; launchctl enable gui/$uid/$label 2>/dev/null; launchctl bootstrap gui/$uid ~/Library/LaunchAgents/$label.plist && launchctl kickstart -k gui/$uid/$label"
 sleep 2
 state=$(ssh -n "$host" "launchctl print gui/$uid/$label 2>/dev/null | awk '/state =/ {print \$3; exit}'")
 if [[ "$state" == "running" ]]; then
-    echo "✓ $label running on $host (reads the pasteboard every 1.5s, read-only)"
+    echo "✓ $label running on $host ($desc)"
 else
     echo "✗ agent not running (state='$state'). Check: ssh $host 'launchctl print gui/$uid/$label'"
     exit 1

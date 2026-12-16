@@ -2,6 +2,9 @@
 Description=clipsync — Linux <-> macOS (+ iPhone) clipboard bridge
 Documentation=https://github.com/nixfred/clipsync
 After=graphical-session.target
+PartOf=graphical-session.target
+# Start only once the compositor exported WAYLAND_DISPLAY (default.target
+# raced the compositor at boot and left clipsync talking to a dead socket).
 
 [Service]
 ExecStart=%h/.local/bin/clipsync
@@ -9,4 +12,4 @@ Restart=on-failure
 RestartSec=10
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
