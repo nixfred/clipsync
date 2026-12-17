@@ -43,9 +43,11 @@ MAC_HOST="${MAC_HOST:-}"                  # ssh host alias of the Mac (required)
 # unless the SSH client forwards one, which makes pbpaste/pbcopy fall back to
 # MacRoman and mangle non-ASCII text (emoji, dashes, curly quotes).
 MAC_LOCALE="${MAC_LOCALE:-en_US.UTF-8}"
-POLL_SECS="${POLL_SECS:-1}"               # seconds between ticks
+POLL_SECS="${POLL_SECS:-0.5}"             # seconds between ticks
 HEARTBEAT_SECS="${HEARTBEAT_SECS:-30}"    # status file refresh interval (independent of POLL_SECS)
-OFFLINE_BACKOFF_SECS="${OFFLINE_BACKOFF_SECS:-15}"
+OFFLINE_BACKOFF_SECS="${OFFLINE_BACKOFF_SECS:-2}"
+SSH_TIMEOUT_SECS="${SSH_TIMEOUT_SECS:-30}" # includes remote commands, not just connecting
+CLIP_READ_TIMEOUT_SECS="${CLIP_READ_TIMEOUT_SECS:-3}"
 IMG_BACKOFF_SECS="${IMG_BACKOFF_SECS:-60}"  # pause PNG reads this long after one fails
 MAX_BYTES="${MAX_BYTES:-67108864}"        # 64MB — never silently drop a photo
 MAX_EDGE="${MAX_EDGE:-2560}"              # downscale phone photos to this long edge (0 = off)
@@ -76,11 +78,17 @@ if [[ -z "$MAC_HOST" ]]; then
     log "MAC_HOST is not set. Put  MAC_HOST=<ssh alias of your Mac>  in $CONFIG"
     exit 78
 fi
-for dep in wl-copy wl-paste ssh sha256sum basenc; do
+for dep in wl-copy wl-paste ssh sha256sum basenc timeout; do
     command -v "$dep" >/dev/null 2>&1 || { log "missing dependency: $dep"; exit 69; }
 done
 
-SSH=(ssh -o ConnectTimeout=5 -o BatchMode=yes "$MAC_HOST")
+SSH=(timeout --foreground --kill-after=2 "$SSH_TIMEOUT_SECS" ssh
+    -o ConnectTimeout=3 -o ConnectionAttempts=1
+    -o ServerAliveInterval=3 -o ServerAliveCountMax=2
+    -o BatchMode=yes "$MAC_HOST")
+# A lazy Wayland offer can also stop answering while its application is still
+# alive. Never let a local clipboard read block the next iPhone/Mac poll.
+WL_PASTE=(timeout --foreground --kill-after=1 "$CLIP_READ_TIMEOUT_SECS" wl-paste)
 # An awake Mac can still suspend Handoff advertising after user inactivity.
 # Wake user activity only when forwarding a new local copy, so the iPhone
 # can discover the new clipboard. This does not unlock a locked Mac.
@@ -147,14 +155,14 @@ local_matches_hash() {
     if [[ "$kind" == image ]]; then
         [[ "${local_types:-}" == *image/png* ]] || return 1
         (( SECONDS >= IMG_BACKOFF_UNTIL )) || return 1
-        wl-paste --type image/png > "$LOCAL_IMG_TMP" 2>/dev/null || return 1
+        "${WL_PASTE[@]}" --type image/png > "$LOCAL_IMG_TMP" 2>/dev/null || return 1
         cur_size=$(stat -c%s "$LOCAL_IMG_TMP" 2>/dev/null || echo 0)
         (( cur_size > 0 )) || return 1
         cur_h=$(hash_stdin < "$LOCAL_IMG_TMP")
         [[ "$cur_h" == "$want" ]]
     else
         [[ -n "${local_types:-}" && "${local_types:-}" != *image/png* ]] || return 1
-        cur_text=$(wl-paste --no-newline --type text 2>/dev/null || true)
+        cur_text=$("${WL_PASTE[@]}" --no-newline --type text 2>/dev/null || true)
         [[ -n "$cur_text" ]] || return 1
         cur_h=$(printf %s "$cur_text" | hash_stdin)
         [[ "$cur_h" == "$want" ]]
@@ -255,7 +263,7 @@ ferry_furl() {
 }
 
 log "clipsync started (mac=$MAC_HOST poll=${POLL_SECS}s max_edge=${MAX_EDGE} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-unset})"
-write_status online none none 0
+write_status connecting none none 0
 
 while :; do
     TICKS=$((TICKS + 1))
@@ -265,7 +273,7 @@ while :; do
     # Service restarts and applications exiting can remove that owner while
     # the Mac still has exactly the last synced content. Recover that content
     # instead of suppressing it as a duplicate (including cached images/furls).
-    if local_types=$(wl-paste --list-types 2>"$STATE_DIR/.wlerr"); then
+    if local_types=$("${WL_PASTE[@]}" --list-types 2>"$STATE_DIR/.wlerr"); then
         WL_ERR_COUNT=0
     else
         local_types=""
@@ -277,7 +285,7 @@ while :; do
                 if [[ -n "$new_wd" && "$new_wd" != "${WAYLAND_DISPLAY:-}" && -S "${XDG_RUNTIME_DIR:-/run/user/$UID}/$new_wd" ]]; then
                     log "INFO adopting refreshed WAYLAND_DISPLAY=$new_wd (was ${WAYLAND_DISPLAY:-unset})"
                     export WAYLAND_DISPLAY="$new_wd"
-                    if local_types=$(wl-paste --list-types 2>"$STATE_DIR/.wlerr"); then
+                    if local_types=$("${WL_PASTE[@]}" --list-types 2>"$STATE_DIR/.wlerr"); then
                         WL_ERR_COUNT=0
                     else
                         local_types=""
@@ -473,7 +481,7 @@ while :; do
         # every second, and the owner raises a "paste failed" toast each time.
         # After a failed or empty read, leave it alone for IMG_BACKOFF_SECS.
         if (( SECONDS >= IMG_BACKOFF_UNTIL )); then
-            wl-paste --type image/png > "$LOCAL_IMG_TMP" 2>/dev/null || : > "$LOCAL_IMG_TMP"
+            "${WL_PASTE[@]}" --type image/png > "$LOCAL_IMG_TMP" 2>/dev/null || : > "$LOCAL_IMG_TMP"
             size=$(stat -c%s "$LOCAL_IMG_TMP" 2>/dev/null || echo 0)
             (( size > 0 )) || IMG_BACKOFF_UNTIL=$(( SECONDS + IMG_BACKOFF_SECS ))
         else
@@ -518,7 +526,7 @@ while :; do
         fi
     else
         IMG_BACKOFF_UNTIL=0   # the PNG is gone; the next one gets a fresh try
-        local_clip=$(wl-paste --no-newline --type text 2>/dev/null || true)
+        local_clip=$("${WL_PASTE[@]}" --no-newline --type text 2>/dev/null || true)
         if [[ -n "$local_clip" && ${#local_clip} -le $MAX_BYTES ]]; then
             local_h=$(printf %s "$local_clip" | hash_stdin)
             if [[ "$local_h" != "$last" ]]; then

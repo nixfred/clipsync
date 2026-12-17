@@ -31,7 +31,7 @@ fi
 
 echo "→ checking dependencies"
 missing=()
-for d in wl-copy wl-paste ssh sha256sum basenc systemctl; do command -v "$d" >/dev/null || missing+=("$d"); done
+for d in wl-copy wl-paste ssh sha256sum basenc timeout systemctl; do command -v "$d" >/dev/null || missing+=("$d"); done
 if (( ${#missing[@]} )); then
     echo "✗ missing: ${missing[*]}   (wl-clipboard, openssh, coreutils, systemd)"; exit 69
 fi
@@ -52,7 +52,10 @@ if [[ -n "$host" ]]; then
         cat >> "$cfg" <<EOF
 # clipsync configuration (shell syntax). Environment variables override these.
 MAC_HOST=$host          # ssh alias of your Mac (see README for the ControlMaster block)
-#POLL_SECS=1            # seconds between ticks
+#POLL_SECS=0.5          # seconds between ticks
+#OFFLINE_BACKOFF_SECS=2 # seconds before retrying an unavailable Mac
+#SSH_TIMEOUT_SECS=30   # hard deadline for each remote command or transfer
+#CLIP_READ_TIMEOUT_SECS=3 # hard deadline for each local clipboard read
 #MAX_EDGE=2560          # downscale phone photos to this long edge; 0 = full resolution
 #MAX_BYTES=67108864     # hard cap on a single clip (64MB)
 #TOAST=1                # notify-send when an image arrives

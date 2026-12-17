@@ -74,7 +74,10 @@ Many Wayland setups run `wl-paste --primary --watch wl-copy` so mouse-highlighte
 | key | default | meaning |
 |---|---|---|
 | `MAC_HOST` | — | ssh alias of the Mac (required) |
-| `POLL_SECS` | `1` | seconds between ticks |
+| `POLL_SECS` | `0.5` | seconds between ticks, in addition to transfer time |
+| `OFFLINE_BACKOFF_SECS` | `2` | seconds before retrying an unavailable Mac |
+| `SSH_TIMEOUT_SECS` | `30` | hard deadline for each remote command or transfer; increase for slow links or large images |
+| `CLIP_READ_TIMEOUT_SECS` | `3` | hard deadline for local clipboard reads, so a stalled application cannot block incoming phone copies |
 | `MAX_EDGE` | `2560` | downscale phone photos to this long edge; `0` = full resolution |
 | `MAX_BYTES` | `67108864` | hard cap on one clip (64MB); anything larger toasts and is skipped |
 | `TOAST` | `1` | desktop notification when an image arrives |
@@ -98,7 +101,12 @@ Lines look like `mac->linux furl-image 4769259B 0520b2b75d1f 1440x2560` and `pho
 
 **Pasted early and got the old clip.** A full-resolution photo takes a few seconds (Universal Clipboard handoff, then the transfer). Wait for the toast.
 
-**Mac asleep.** clipsync backs off 15s and resumes on its own; nothing to do.
+**Mac asleep or offline.** No iPhone clipboard can cross the bridge while the
+Mac is unreachable. clipsync retries after 2s and resumes automatically once
+the Mac returns. A connection attempt is capped at 3s; an established but stuck
+remote command is capped at `SSH_TIMEOUT_SECS`. Check `clipsync-status` on each
+Linux host to distinguish an offline gateway from an idle clipboard.
+`clipsync-status` exits nonzero for an offline or stale bridge.
 
 **Clipboard disappeared after a service restart or an app closed.** The bridge
 checks whether Wayland still has a clipboard owner and restores the Mac's
@@ -122,7 +130,8 @@ The Mac agent (`mac/uc-pull.sh`) exists because a pasteboard read over SSH does 
 ## Limitations
 
 - Wayland only on Linux (`wl-clipboard`). X11 would need `xclip`/`xsel` in three places — PRs welcome.
-- One Mac, one Linux box. Not a mesh.
+- Multiple Linux clients may connect directly to the same Mac. Each runs its
+  own bridge, so one sleeping Linux host does not block another.
 - The Mac has to be awake and logged in; Universal Clipboard does not work from a locked or sleeping Mac.
 - Linux → iPhone requires the phone to fetch the Mac clipboard when pasting
   (see above); it is not a background write to iOS.

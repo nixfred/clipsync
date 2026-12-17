@@ -13,4 +13,8 @@ if (( age > 90 )); then
     echo "  WARN status stale (${age}s) — daemon may be wedged; see: journalctl --user -u clipsync -n 20"
     exit 1
 fi
+if [[ "$state" != online ]]; then
+    echo "  Mac gateway not connected; iPhone copies cannot arrive until it connects"
+    exit 1
+fi
 exit 0
