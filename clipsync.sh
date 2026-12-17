@@ -19,8 +19,8 @@
 # stomp the furl before it was ever ferried. So each tick fetches the Mac
 # fingerprint FIRST and ferries a fresh furl BEFORE any local push.
 #
-# Images: pbcopy/pbpaste are text-only, so direct images go through osascript
-# («class PNGf»); furl photos are resolved on the Mac (sips converts + scales).
+# Read PNG and UTF-8 directly from the guarded Mac pasteboard. Older agents
+# use AppleScript and pbpaste. File URL photos use sips to convert and scale.
 #
 # OBSERVABILITY: every ferry / error / offline transition is logged to the
 # journal (`journalctl --user -u clipsync -f`); a health snapshot lives in
@@ -89,16 +89,14 @@ SSH=(timeout --foreground --kill-after=2 "$SSH_TIMEOUT_SECS" ssh
 # A lazy Wayland offer can also stop answering while its application is still
 # alive. Never let a local clipboard read block the next iPhone/Mac poll.
 WL_PASTE=(timeout --foreground --kill-after=1 "$CLIP_READ_TIMEOUT_SECS" wl-paste)
-# An awake Mac can still suspend Handoff advertising after user inactivity.
-# Wake user activity only when forwarding a new local copy, so the iPhone
-# can discover the new clipboard. This does not unlock a locked Mac.
-MAC_WAKE="/usr/bin/caffeinate -u -t 1"
 OSA_INFO="osascript -e 'clipboard info'"
 # The Mac LaunchAgent com.clipsync.ucpull runs ~/bin/ucwatch, which publishes
 # NSPasteboard.changeCount to /tmp/.clipsync.cc (on change and every 2s) and
 # holds /tmp/.clipsync.busy while materializing an incoming Universal Clipboard
 # item. While the count is unchanged and fresh, a tick skips Mac-side osascript
 # and pbpaste. A stale or missing file falls back to the every-tick read.
+# Expanded by the remote Mac shell only.
+# shellcheck disable=SC2016
 MAC_CC_PROBE='f=/tmp/.clipsync.cc; b=/tmp/.clipsync.busy; o=/tmp/.clipsync.origin; now=$(date +%s); busy=0; if [ -f "$b" ]; then bm=$(stat -f %m "$b" 2>/dev/null || echo 0); [ $((now - bm)) -lt 15 ] && busy=1; fi; oh=apple; ots=0; osha=none; occ=""; ohost=""; otime=0; ohash=""; if [ -r "$o" ]; then read -r occ ohost otime ohash < "$o" 2>/dev/null || true; fi; if c=$(cat "$f" 2>/dev/null) && m=$(stat -f %m "$f" 2>/dev/null); then [ "$c" = "$occ" ] && [ -n "$ohost" ] && { oh="$ohost"; ots="${otime:-0}"; osha="${ohash:-none}"; }; echo "$c $m $now $busy $oh $ots $osha"; else echo "none 0 $now $busy apple 0 none"; fi'
 REMOTE_CC_CACHE=""
 OSA_GET_PNG="osascript -e 'the clipboard as «class PNGf»'"
@@ -107,8 +105,47 @@ OSA_FURL_PATH="osascript -e 'POSIX path of (the clipboard as «class furl»)'"
 # to overwrite (exit 42) whenever Universal Clipboard is busy or the live Mac
 # changeCount already moved past EXPECTED_CC. On success, stamp /tmp/.clipsync.origin
 # only if changeCount advanced by exactly 1, and print the new changeCount.
+# Expanded by the remote Mac shell only.
+# shellcheck disable=SC2016
 MAC_SET_TEXT_CMD='if [ -x "$HOME/bin/ucwatch" ] && [ -n "${EXPECTED_CC:-}" ]; then "$HOME/bin/ucwatch" --guard "$EXPECTED_CC" </dev/null || exit 42; fi; LC_ALL="$MAC_LOCALE" pbcopy || exit 1; if [ -x "$HOME/bin/ucwatch" ]; then new_cc=$("$HOME/bin/ucwatch" --cc </dev/null 2>/dev/null || true); if [ -n "$new_cc" ] && { [ -z "${EXPECTED_CC:-}" ] || [ "$new_cc" = "$((EXPECTED_CC + 1))" ]; }; then tmp="/tmp/.clipsync.origin.$$"; printf "%s %s %s %s\n" "$new_cc" "${CLIP_ORIGIN:-linux}" "${CLIP_TS_MS:-0}" "${CLIP_SHA:-none}" > "$tmp" && mv -f "$tmp" /tmp/.clipsync.origin; fi; printf "%s\n" "$new_cc"; fi; /usr/bin/caffeinate -u -t 1 </dev/null >/dev/null 2>&1 &'
+# Expanded by the remote Mac shell only.
+# shellcheck disable=SC2016
 MAC_SET_PNG_CMD='d=$(mktemp -d /tmp/.clipsync.XXXXXX) || exit 1; t="$d/in.png"; cat > "$t" || { rm -rf "$d"; exit 1; }; if [ -x "$HOME/bin/ucwatch" ] && [ -n "${EXPECTED_CC:-}" ]; then if ! "$HOME/bin/ucwatch" --guard "$EXPECTED_CC" </dev/null; then rm -rf "$d"; exit 42; fi; fi; if ! osascript -e "on run argv" -e "set the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)" -e "end run" -- "$t" </dev/null >/dev/null; then rm -rf "$d"; exit 1; fi; rm -rf "$d"; if [ -x "$HOME/bin/ucwatch" ]; then new_cc=$("$HOME/bin/ucwatch" --cc </dev/null 2>/dev/null || true); if [ -n "$new_cc" ] && { [ -z "${EXPECTED_CC:-}" ] || [ "$new_cc" = "$((EXPECTED_CC + 1))" ]; }; then tmp="/tmp/.clipsync.origin.$$"; printf "%s %s %s %s\n" "$new_cc" "${CLIP_ORIGIN:-linux}" "${CLIP_TS_MS:-0}" "${CLIP_SHA:-none}" > "$tmp" && mv -f "$tmp" /tmp/.clipsync.origin; fi; printf "%s\n" "$new_cc"; fi; /usr/bin/caffeinate -u -t 1 </dev/null >/dev/null 2>&1 &'
+
+# Only old agents and formats without a native reader need AppleScript.
+# Status 42 means the item changed or is still being downloaded.
+remote_kind() {
+    local cmd="$OSA_INFO"
+    if [[ -n "$remote_cc" ]]; then
+        cmd="if [ -x \"\$HOME/bin/ucwatch\" ]; then
+                 \"\$HOME/bin/ucwatch\" --kind $remote_cc
+                 rc=\$?
+                 [ \"\$rc\" = 64 ] || exit \"\$rc\"
+             fi
+             $OSA_INFO"
+    fi
+    "${SSH[@]}" "$cmd" 2>/dev/null
+}
+
+fetch_remote_png() {
+    if [[ "$remote_info" == native:PNGf ]]; then
+        "${SSH[@]}" "\"\$HOME/bin/ucwatch\" --read $remote_cc" 2>/dev/null
+    else
+        ( set -o pipefail; "${SSH[@]}" "$OSA_GET_PNG" 2>/dev/null \
+            | tr -d '\n' \
+            | sed -e 's/^«data PNGf//' -e 's/»$//' \
+            | basenc --base16 -d 2>/dev/null )
+    fi
+}
+
+# Bash command substitution strips trailing newlines. Append a sentinel on
+# success only, so a timed-out read can never be sent back as truncated text.
+read_text() {
+    local LC_ALL=C value
+    value=$("$@" 2>/dev/null && printf .) || return $?
+    REPLY=${value%.}
+    text_bytes=${#REPLY}
+}
 
 # Resolve the furl on the Mac clipboard and emit PNG bytes to stdout. Phone
 # photos are 12-48 megapixels; as PNG that is 30-60MB — slow to move, too big
@@ -116,7 +153,7 @@ MAC_SET_PNG_CMD='d=$(mktemp -d /tmp/.clipsync.XXXXXX) || exit 1; t="$d/in.png"; 
 # does not need that, so the long edge is capped at MAX_EDGE (sips -Z keeps
 # aspect and never upscales). Full resolution stays on the phone.
 fetch_remote_furl_png() {
-    "${SSH[@]}" "MAX_EDGE=$MAX_EDGE bash -s" 2>/dev/null <<'RSCRIPT'
+    "${SSH[@]}" "EXPECTED_CC='$remote_cc' MAX_EDGE=$MAX_EDGE bash -s" 2>/dev/null <<'RSCRIPT'
 p=$(osascript -e 'POSIX path of (the clipboard as «class furl»)' 2>/dev/null)
 [ -n "$p" ] && [ -f "$p" ] || exit 1
 case "$(file -b "$p" 2>/dev/null)" in
@@ -132,6 +169,9 @@ if [ "${MAX_EDGE:-0}" -gt 0 ] && { [ "${w:-0}" -gt "$MAX_EDGE" ] || [ "${h:-0}" 
     sips -Z "$MAX_EDGE" -s format png "$p" --out "$out" >/dev/null 2>&1 || exit 3
 else
     sips -s format png "$p" --out "$out" >/dev/null 2>&1 || exit 3
+fi
+if [ -n "$EXPECTED_CC" ]; then
+    "$HOME/bin/ucwatch" --guard "$EXPECTED_CC" </dev/null || exit 42
 fi
 cat "$out"
 RSCRIPT
@@ -151,7 +191,7 @@ local_clip_ms() {
 # Check whether the live local clipboard already holds a given hash (prevents
 # redundant wl-copy / duplicate toasts when multiple Linux peers sync with the Mac).
 local_matches_hash() {
-    local kind="$1" want="$2" cur_h cur_text cur_size
+    local kind="$1" want="$2" cur_h cur_size REPLY text_bytes
     if [[ "$kind" == image ]]; then
         [[ "${local_types:-}" == *image/png* ]] || return 1
         (( SECONDS >= IMG_BACKOFF_UNTIL )) || return 1
@@ -162,9 +202,8 @@ local_matches_hash() {
         [[ "$cur_h" == "$want" ]]
     else
         [[ -n "${local_types:-}" && "${local_types:-}" != *image/png* ]] || return 1
-        cur_text=$("${WL_PASTE[@]}" --no-newline --type text 2>/dev/null || true)
-        [[ -n "$cur_text" ]] || return 1
-        cur_h=$(printf %s "$cur_text" | hash_stdin)
+        read_text "${WL_PASTE[@]}" --no-newline --type text || return 1
+        cur_h=$(printf %s "$REPLY" | hash_stdin)
         [[ "$cur_h" == "$want" ]]
     fi
 }
@@ -181,6 +220,17 @@ push_png_to_mac() {
     "${SSH[@]}" "export EXPECTED_CC='$remote_cc' CLIP_ORIGIN='$SELF_HOST' CLIP_TS_MS='$ts_ms' CLIP_SHA='$clip_sha'; $MAC_SET_PNG_CMD" 2>/dev/null
 }
 
+# An unrelated phone copy can land between pbcopy and the change-count read.
+# Acknowledge only our own single increment. Never cache a later generation.
+track_push() {
+    REMOTE_INFO_CACHE=""
+    REMOTE_INFO_VALID=0
+    if [[ -n "$remote_cc" && "$1" =~ ^[0-9]+$ ]] && (( $1 == remote_cc + 1 )); then
+        REMOTE_CC_CACHE="$1"
+        REMOTE_INFO_VALID=1
+    fi
+}
+
 # Health snapshot: epoch state(online|offline) lastdir lastkind lastbytes ticks
 write_status() {
     printf '%s %s %s %s %s %s\n' \
@@ -188,7 +238,6 @@ write_status() {
     LAST_STATUS_SECS=$SECONDS
 }
 
-preview() { printf %s "$1" | tr '\n' ' ' | head -c 48; }
 dims()    { command -v magick >/dev/null 2>&1 && magick identify -format '%wx%h' "$1" 2>/dev/null || true; }
 toast_image() {
     [[ "$TOAST" == 1 ]] && command -v notify-send >/dev/null 2>&1 || return 0
@@ -210,6 +259,9 @@ went_offline() {
     sleep "$OFFLINE_BACKOFF_SECS"
 }
 mark_online() {
+    if (( ! ONLINE || TICKS == 1 || SECONDS - LAST_STATUS_SECS >= HEARTBEAT_SECS )); then
+        write_status online "$LAST_DIR" "$LAST_KIND" "$LAST_BYTES"
+    fi
     if (( ! ONLINE )); then log "$MAC_HOST reachable again — sync resumed"; fi
     ONLINE=1
 }
@@ -243,7 +295,7 @@ ferry_furl() {
         return 0
     fi
     remote_h=$(hash_stdin < "$part")
-    if [[ "$remote_h" == "$last" ]] || local_matches_hash image "$remote_h"; then
+    if [[ "$remote_h" == "$last" && "$fresh_apple" == 0 ]] || local_matches_hash image "$remote_h"; then
         mv -f "$part" "$IMG_TMP"
         echo "$remote_h" > "$LAST_HASH_FILE"
         return 0
@@ -326,7 +378,7 @@ while :; do
             # ucwatch is actively materializing an incoming Universal Clipboard item.
             # Pause briefly and never push Linux->Mac while busy.
             mark_online
-            sleep 0.4
+            sleep 0.1
             continue
         fi
         if [[ $cc_val =~ ^[0-9]+$ && $cc_mtime =~ ^[0-9]+$ && $cc_now =~ ^[0-9]+$ ]] && (( cc_now - cc_mtime <= 6 )); then
@@ -334,8 +386,12 @@ while :; do
         fi
         if [[ -n $remote_cc && $remote_cc == "$REMOTE_CC_CACHE" ]] && (( REMOTE_INFO_VALID )) && [[ $last != none ]]; then
             remote_info=$REMOTE_INFO_CACHE; mark_online; remote_ok=1; remote_same=1
-        elif remote_info=$("${SSH[@]}" "$OSA_INFO" 2>/dev/null); then
+        elif remote_info=$(remote_kind); then
             mark_online; remote_ok=1
+        elif (( $? == 42 )); then
+            mark_online
+            sleep 0.1
+            continue
         fi
     fi
 
@@ -349,6 +405,12 @@ while :; do
     # direct image, or text) BEFORE checking Linux->Mac so pending local activity
     # never stomps an incoming iPhone copy.
     if (( ! remote_same )); then
+        # Recopying the same bytes on the phone is a new copy. A pending
+        # local change must not win just because the last hash still matches.
+        fresh_apple=0
+        if [[ "$remote_origin" == apple && -n "$remote_cc" && -n "$REMOTE_CC_CACHE" && "$remote_cc" != "$REMOTE_CC_CACHE" ]]; then
+            fresh_apple=1
+        fi
         skip_stale_peer=0
         if [[ "$remote_origin" != "apple" && "$remote_origin_ms" -gt 0 ]]; then
             local_ms=$(local_clip_ms)
@@ -371,8 +433,8 @@ while :; do
                 if [[ -z "$furl_path" ]]; then
                     remote_cache_ok=0
                     log "WARN furl detected in clipboard info but path probe returned empty — will retry"
-                elif [[ "$furl_path" != "$FURL_PATH_CACHE" ]]; then
-                    log "phone furl: ${furl_path##*/}"
+                elif [[ "$furl_path" != "$FURL_PATH_CACHE" || "$fresh_apple" == 1 ]]; then
+                    log "phone file URL detected"
                     if ferry_furl; then
                         FURL_PATH_CACHE="$furl_path"
                         REMOTE_INFO_CACHE="$remote_info"
@@ -389,14 +451,11 @@ while :; do
                 # (or, without ucwatch, whenever the clipboard-info fingerprint moved).
                 if [[ -n "$remote_cc" || "$remote_info" != "$REMOTE_INFO_CACHE" ]]; then
                     part="${IMG_TMP}.part"
-                    if ( set -o pipefail; "${SSH[@]}" "$OSA_GET_PNG" 2>/dev/null \
-                            | tr -d '\n' \
-                            | sed -e 's/^«data PNGf//' -e 's/»$//' \
-                            | basenc --base16 -d > "$part" 2>/dev/null ); then
+                    if fetch_remote_png > "$part"; then
                         size=$(stat -c%s "$part" 2>/dev/null || echo 0)
                         if (( size > 0 && size <= MAX_BYTES )); then
                             remote_h=$(hash_stdin < "$part")
-                            if [[ "$remote_h" == "$last" ]]; then
+                            if [[ "$remote_h" == "$last" && "$fresh_apple" == 0 ]]; then
                                 mv -f "$part" "$IMG_TMP"
                                 REMOTE_INFO_CACHE="$remote_info"
                             elif local_matches_hash image "$remote_h"; then
@@ -436,18 +495,28 @@ while :; do
                 fi
             else
                 FURL_PATH_CACHE=""
-                # Text: pbpaste is cheap, hash-compare on change.
-                if remote_clip=$("${SSH[@]}" "LC_ALL=$MAC_LOCALE pbpaste" 2>/dev/null); then
-                    if [[ -n "$remote_clip" && ${#remote_clip} -le $MAX_BYTES ]]; then
+                text_cmd="LC_ALL=$MAC_LOCALE pbpaste"
+                if [[ "$remote_info" == native:utf8 ]]; then
+                    text_cmd="\"\$HOME/bin/ucwatch\" --read $remote_cc"
+                fi
+                if read_text "${SSH[@]}" "$text_cmd"; then
+                    remote_clip=$REPLY
+                    if (( text_bytes == 0 )) && [[ "$remote_info" == *utf8* ]]; then
+                        # A promised text item can temporarily return no bytes.
+                        remote_cache_ok=0
+                    elif (( text_bytes > MAX_BYTES )); then
+                        log "SKIP mac->linux text ${text_bytes}B exceeds ${MAX_BYTES}B cap"
+                        remote_applied=1
+                    elif (( text_bytes > 0 )); then
                         remote_h=$(printf %s "$remote_clip" | hash_stdin)
-                        if [[ "$remote_h" != "$last" ]]; then
+                        if [[ "$remote_h" != "$last" || "$fresh_apple" == 1 ]]; then
                             if local_matches_hash text "$remote_h"; then
                                 echo "$remote_h" > "$LAST_HASH_FILE"
                                 remote_applied=1
-                            elif printf %s "$remote_clip" | wl-copy; then
+                            elif printf %s "$remote_clip" | wl-copy --type text/plain; then
                                 echo "$remote_h" > "$LAST_HASH_FILE"
-                                record 'mac->linux' text "${#remote_clip}"
-                                log "mac->linux text ${#remote_clip}B [$(preview "$remote_clip")] ${remote_h:0:12}"
+                                record 'mac->linux' text "$text_bytes"
+                                log "mac->linux text ${text_bytes}B ${remote_h:0:12}"
                                 remote_applied=1
                             else
                                 remote_cache_ok=0
@@ -456,6 +525,9 @@ while :; do
                         fi
                     fi
                     (( remote_cache_ok )) && REMOTE_INFO_CACHE="$remote_info"
+                elif (( $? == 42 )); then
+                    sleep 0.1
+                    continue
                 else
                     remote_cache_ok=0
                     went_offline
@@ -502,16 +574,9 @@ while :; do
                     mark_online
                     record 'linux->mac' image "$size"
                     log "linux->mac image ${size}B ${local_h:0:12}"
-                    if REMOTE_INFO_CACHE=$("${SSH[@]}" "$OSA_INFO" 2>/dev/null); then
-                        REMOTE_INFO_VALID=1
-                    else
-                        REMOTE_INFO_CACHE=""
-                        REMOTE_INFO_VALID=0
-                    fi
-                    [[ "$new_cc" =~ ^[0-9]+$ ]] && REMOTE_CC_CACHE="$new_cc"
+                    track_push "$new_cc"
                 elif (( rc == 42 )); then
                     log "linux->mac image deferred (Mac/iPhone clipboard changed concurrently)"
-                    REMOTE_CC_CACHE=""
                     REMOTE_INFO_CACHE=""
                     REMOTE_INFO_VALID=0
                     sleep 0.2
@@ -526,8 +591,8 @@ while :; do
         fi
     else
         IMG_BACKOFF_UNTIL=0   # the PNG is gone; the next one gets a fresh try
-        local_clip=$("${WL_PASTE[@]}" --no-newline --type text 2>/dev/null || true)
-        if [[ -n "$local_clip" && ${#local_clip} -le $MAX_BYTES ]]; then
+        if read_text "${WL_PASTE[@]}" --no-newline --type text && (( text_bytes > 0 && text_bytes <= MAX_BYTES )); then
+            local_clip=$REPLY
             local_h=$(printf %s "$local_clip" | hash_stdin)
             if [[ "$local_h" != "$last" ]]; then
                 if [[ -n "$remote_origin_sha" && "$local_h" == "$remote_origin_sha" ]]; then
@@ -540,18 +605,11 @@ while :; do
                 if (( rc == 0 )); then
                     echo "$local_h" > "$LAST_HASH_FILE"
                     mark_online
-                    record 'linux->mac' text "${#local_clip}"
-                    log "linux->mac text ${#local_clip}B [$(preview "$local_clip")] ${local_h:0:12}"
-                    if REMOTE_INFO_CACHE=$("${SSH[@]}" "$OSA_INFO" 2>/dev/null); then
-                        REMOTE_INFO_VALID=1
-                    else
-                        REMOTE_INFO_CACHE=""
-                        REMOTE_INFO_VALID=0
-                    fi
-                    [[ "$new_cc" =~ ^[0-9]+$ ]] && REMOTE_CC_CACHE="$new_cc"
+                    record 'linux->mac' text "$text_bytes"
+                    log "linux->mac text ${text_bytes}B ${local_h:0:12}"
+                    track_push "$new_cc"
                 elif (( rc == 42 )); then
                     log "linux->mac text deferred (Mac/iPhone clipboard changed concurrently)"
-                    REMOTE_CC_CACHE=""
                     REMOTE_INFO_CACHE=""
                     REMOTE_INFO_VALID=0
                     sleep 0.2
@@ -564,12 +622,6 @@ while :; do
                 continue
             fi
         fi
-    fi
-
-    # Heartbeat: refresh status on wall-clock interval regardless of POLL_SECS,
-    # so clipsync-status never false-alarms when POLL_SECS > 1.
-    if (( SECONDS - LAST_STATUS_SECS >= HEARTBEAT_SECS )); then
-        write_status "$([[ $ONLINE == 1 ]] && echo online || echo offline)" "$LAST_DIR" "$LAST_KIND" "$LAST_BYTES"
     fi
 
     sleep "$POLL_SECS"

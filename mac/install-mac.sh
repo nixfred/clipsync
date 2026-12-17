@@ -33,7 +33,7 @@ ssh -n "$host" 'mkdir -p ~/bin ~/Library/LaunchAgents'
 if ssh -n "$host" 'command -v swiftc >/dev/null 2>&1'; then
     scp -q "$here/ucwatch.swift" "$host:$remote_home/bin/ucwatch.swift"
     echo "→ compiling ucwatch on $host from source"
-    ssh -n "$host" 'swiftc -O ~/bin/ucwatch.swift -o ~/bin/ucwatch.new && mv -f ~/bin/ucwatch.new ~/bin/ucwatch && chmod +x ~/bin/ucwatch'
+    ssh -n "$host" 'nice -n 10 swiftc -O ~/bin/ucwatch.swift -o ~/bin/ucwatch.new && mv -f ~/bin/ucwatch.new ~/bin/ucwatch && chmod +x ~/bin/ucwatch'
     program="$remote_home/bin/ucwatch"
     desc="polls NSPasteboard.changeCount every 0.25s, guards writes, materializes on change, read-only"
 else
@@ -52,7 +52,8 @@ rm -f "$tmp"
 ssh -n "$host" "plutil -lint ~/Library/LaunchAgents/$label.plist >/dev/null"
 
 echo "→ (re)loading LaunchAgent in gui/$uid"
-ssh -n "$host" "launchctl bootout gui/$uid/$label 2>/dev/null; launchctl enable gui/$uid/$label 2>/dev/null; launchctl bootstrap gui/$uid ~/Library/LaunchAgents/$label.plist && launchctl kickstart -k gui/$uid/$label"
+# RunAtLoad starts the new watcher. Avoid interrupting its first clipboard read.
+ssh -n "$host" "launchctl bootout gui/$uid/$label 2>/dev/null; launchctl enable gui/$uid/$label 2>/dev/null; launchctl bootstrap gui/$uid ~/Library/LaunchAgents/$label.plist"
 sleep 2
 state=$(ssh -n "$host" "launchctl print gui/$uid/$label 2>/dev/null | awk '/state =/ {print \$3; exit}'")
 if [[ "$state" == "running" ]]; then

@@ -16,6 +16,9 @@
 //                              STRICTLY READ-ONLY on the pasteboard.
 //                           3. Re-reads changeCount, publishes it, and removes the busy file.
 //   ucwatch --cc          Prints live NSPasteboard.general.changeCount and exits 0.
+//   ucwatch --kind <cc>   Check available types without rendering every representation.
+//   ucwatch --read <cc>   Write raw PNG or UTF-8 to stdout for the same generation.
+//                         42 means retry, 64 selects the legacy format reader.
 //   ucwatch --guard <cc>  Exits 0 only if not busy AND live changeCount == <cc>; else 42.
 //                         Called right before Linux->Mac pbcopy/set-clipboard so a concurrent
 //                         Mac or iPhone copy is never overwritten.
@@ -60,16 +63,36 @@ func originMatches(_ cc: Int) -> Bool {
     return first.flatMap { Int($0) } == cc
 }
 
-// ---------- CLI subcommands (--cc, --guard <expected_cc>) ----------
+// Unlike AppleScript's "clipboard info", querying types doesn't convert an
+// image to every format an app could paste. Keep file URLs on the sips path.
+func nativeKind(_ board: NSPasteboard) -> String? {
+    let types = board.types ?? []
+    if types.contains(.fileURL) { return "furl" }
+    if types.contains(.png) { return "PNGf" }
+    if types.contains(.string) || types.contains(.URL) { return "utf8" }
+    return nil
+}
+
+func nativeData(_ board: NSPasteboard, kind: String) -> Data? {
+    switch kind {
+    case "PNGf": return board.data(forType: .png)
+    case "utf8":
+        guard let value = board.string(forType: .string) ?? board.string(forType: .URL) else { return nil }
+        return Data(value.utf8)
+    default: return nil
+    }
+}
+
+// ---------- CLI subcommands ----------
 let args = CommandLine.arguments
 if args.count >= 2 {
     switch args[1] {
     case "--cc":
         print(pb.changeCount)
         exit(0)
-    case "--guard":
+    case "--guard", "--kind", "--read":
         guard args.count >= 3, let expected = Int(args[2]) else {
-            fputs("usage: ucwatch --guard <changeCount>\n", stderr)
+            fputs("usage: ucwatch --guard|--kind|--read <changeCount>\n", stderr)
             exit(64)
         }
         if isBusyFresh() {
@@ -79,9 +102,21 @@ if args.count >= 2 {
         if cur != expected {
             exit(42)
         }
+        if args[1] == "--guard" { exit(0) }
+        guard let kind = nativeKind(pb) else { exit(64) }
+        if args[1] == "--kind" {
+            guard pb.changeCount == expected else { exit(42) }
+            print("native:\(kind)")
+            exit(0)
+        }
+        // A provider can advertise a type before its data is ready. Never
+        // serialize an incomplete or superseded item as a successful read.
+        guard let bytes = nativeData(pb, kind: kind), !bytes.isEmpty,
+              pb.changeCount == expected, !isBusyFresh() else { exit(42) }
+        FileHandle.standardOutput.write(bytes)
         exit(0)
     default:
-        fputs("usage: ucwatch [--cc | --guard <changeCount>]\n", stderr)
+        fputs("usage: ucwatch [--cc | --guard|--kind|--read <changeCount>]\n", stderr)
         exit(64)
     }
 }
@@ -139,6 +174,7 @@ signal(SIGPIPE, SIG_IGN)
 clearBusy()
 
 while true {
+    var retryNow = false
     autoreleasepool {
         let cc = pb.changeCount
         if cc != seen {
@@ -147,17 +183,22 @@ while true {
             if originMatches(cc) {
                 seen = cc
                 publish(seen)
+                clearBusy()
             } else {
                 setBusy(cc)
                 publish(cc)
                 materialize()
-                seen = pb.changeCount   // a materialized Universal Clipboard item may bump it; re-read
-                publish(seen)
-                clearBusy()
+                // A second copy may have arrived during the blocking read.
+                // Keep the guard up and let the next iteration fetch it too.
+                seen = cc
+                let current = pb.changeCount
+                publish(current)
+                retryNow = current != seen
+                if !retryNow { clearBusy() }
             }
         } else if Date().timeIntervalSince(lastBeat) >= 2 {
             publish(cc)
         }
     }
-    usleep(250_000)
+    if !retryNow { usleep(250_000) }
 }

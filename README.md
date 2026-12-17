@@ -18,7 +18,7 @@ The Mac is the gateway. Linux is the client. The iPhone needs nothing installed:
 
 **Linux → iPhone** goes through the Mac: copy on Linux, then paste on the
 iPhone while it is near the Mac. Each new outgoing text or image briefly
-asserts Mac user activity before setting its clipboard, because an awake but
+asserts Mac user activity after setting its clipboard, because an awake but
 idle Mac can suspend Handoff advertising. This can wake the Mac's display;
 it does not unlock it or change its sleep settings. The phone fetches the
 clipboard when you paste; clipsync does not write directly to iOS.
@@ -33,7 +33,7 @@ clipboard when you paste; clipsync does not write directly to iOS.
 
 ## Install
 
-Set up an SSH alias for the Mac with connection multiplexing — clipsync polls every second, and this makes each poll ~50ms instead of ~200ms:
+Set up an SSH alias for the Mac with connection multiplexing. The default poll interval is half a second. Reusing a connection avoids a new SSH handshake on each poll.
 
 ```
 # ~/.ssh/config
@@ -60,6 +60,10 @@ mac/install-mac.sh mac        # Mac side: the pull agent, installed over SSH —
 ```
 
 That's it. Copy something on the Mac and `wl-paste` on Linux.
+
+On upgrades, run both installers. The Mac installer compiles the native
+reader on the Mac when `swiftc` is available. The Linux client can still
+use the older AppleScript reader if the Mac has not yet been upgraded.
 
 ### Optional: the primary-selection mirror
 
@@ -93,9 +97,15 @@ journalctl --user -u clipsync -n 30 -o cat
 clipsync-status
 ```
 
-Lines look like `mac->linux furl-image 4769259B 0520b2b75d1f 1440x2560` and `phone furl: IMG_1234.jpeg`. `SKIP`, `ERROR`, and `UNREACHABLE` mean what they say.
+Lines look like `mac->linux furl-image 4769259B 0520b2b75d1f 1440x2560`.
+Compare times, byte counts and hash prefixes across clients. The Linux
+bridge omits text previews and photo filenames from its logs.
 
-**Phone copies never reach the Mac.** On the iPhone: toggle Handoff off and on, and Bluetooth off and on. This is the single most common fix; the Mac's `sharingd` can start rejecting the phone's advertisements as replays until the phone re-announces. Confirm the Mac is awake and unlocked. You can watch the Mac's side with `UC_PULL_DEBUG=1` in the agent's plist (`/tmp/ucpull.log` on the Mac).
+**Phone copies never reach the Mac.** Confirm the Mac is awake and near the
+phone with Handoff, Wi-Fi and Bluetooth enabled. On a native installation,
+compare `~/bin/ucwatch --cc` before and after copying on the phone. The count
+should advance. Check `launchctl list com.clipsync.ucpull` and
+`/tmp/ucwatch.err` on the Mac if the watcher stops updating.
 
 **Photo arrives but is gone after one paste.** Something on your desktop is retaking the clipboard — usually a primary-selection mirror (see above) or a clipboard manager that re-copies. `clipsync-restore-image` brings it back; the mirror replacement fixes it for good.
 
@@ -116,18 +126,23 @@ sync is running restores the remote clipboard.
 
 ## How it works
 
-Each tick:
-
-1. Fetch the Mac's clipboard fingerprint (`osascript -e 'clipboard info'`).
-2. **Phone first.** An iPhone photo lands on the Mac as a *file URL* (`«class furl»`) into Universal Clipboard's ephemeral shared-pasteboard folder, which macOS purges the instant the Mac clipboard changes. If a fresh one is present, resolve the path on the Mac, `sips` it to PNG at `MAX_EDGE`, and ferry it to Linux — *before* looking at the Linux side, so a busy Linux clipboard can't stomp it. Freshness is keyed on the file *path* (every copy gets a new UUID folder), because the fingerprint alone is just the URL's byte length and consecutive photos (`IMG_6829`, `IMG_6830`) collide.
-3. Linux side: if the clipboard holds something with a hash we haven't ferried, push it to the Mac (`pbcopy` for text, `osascript` `«class PNGf»` for images).
-4. Mac side: same in reverse for direct images and text.
-
-A single last-synced hash prevents ping-pong. Nothing on the Mac writes the clipboard except when Linux pushes.
-
-The Mac agent (`mac/uc-pull.sh`) exists because a pasteboard read over SSH does **not** trigger Apple's lazy Universal Clipboard fetch — only a read from the logged-in GUI session does. It runs as a LaunchAgent in `gui/<uid>`, reads the pasteboard every 1.5s (text and PNG, so photos resolve too), and never writes it.
+1. The Mac LaunchAgent checks the pasteboard change count every 250 ms.
+   When it changes, the agent reads in the logged-in GUI session to trigger
+   Universal Clipboard. Linux clients pause writes during this fetch. If
+   another copy arrives mid-fetch, the watcher immediately processes it.
+2. Each Linux client checks the published count over SSH. A new Mac or phone
+   copy takes priority. The native reader checks the generation and sends
+   raw PNG or UTF-8, including trailing newlines. A stale or pending read
+   gets retried. File URL photos are converted on the Mac with `sips`.
+3. When the remote item is settled, the client can push a new local copy.
+   The Mac verifies the expected generation before writing. The client
+   acknowledges only a single increment so a concurrent copy is read next.
 
 ## Limitations
+
+- This mirrors the current item. Copies replaced before the next read may
+  be skipped. Text, web links and images are supported. Arbitrary files,
+  video and app-specific rich formats are not transferred as such.
 
 - Wayland only on Linux (`wl-clipboard`). X11 would need `xclip`/`xsel` in three places — PRs welcome.
 - Multiple Linux clients may connect directly to the same Mac. Each runs its
