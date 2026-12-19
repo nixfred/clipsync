@@ -44,6 +44,7 @@ MAC_HOST="${MAC_HOST:-}"                  # ssh host alias of the Mac (required)
 # MacRoman and mangle non-ASCII text (emoji, dashes, curly quotes).
 MAC_LOCALE="${MAC_LOCALE:-en_US.UTF-8}"
 POLL_SECS="${POLL_SECS:-0.5}"             # seconds between ticks
+EMPTY_MAX_RETRIES="${EMPTY_MAX_RETRIES:-6}" # max retries on unchanged non-busy empty/42 Mac clip before skipping
 HEARTBEAT_SECS="${HEARTBEAT_SECS:-30}"    # status file refresh interval (independent of POLL_SECS)
 OFFLINE_BACKOFF_SECS="${OFFLINE_BACKOFF_SECS:-2}"
 SSH_TIMEOUT_SECS="${SSH_TIMEOUT_SECS:-30}" # includes remote commands, not just connecting
@@ -63,6 +64,9 @@ LOCAL_IMG_TMP="${XDG_RUNTIME_DIR:-/tmp}/clipsync-local-${UID}.png"  # RAM tmpfs 
 REMOTE_INFO_CACHE=""
 REMOTE_INFO_VALID=0
 FURL_PATH_CACHE=""   # furl fingerprint = the file PATH (unique per UC copy), NOT the info length
+REMOTE_SKIP_KEY=""   # cc:<n> or info:<sig> of a settled empty/unready Mac generation to skip
+EMPTY_RETRY_KEY=""
+EMPTY_RETRY_COUNT=0
 IMG_BACKOFF_UNTIL=0  # $SECONDS before which a failed local PNG is not re-requested
 WL_ERR_COUNT=0       # consecutive Wayland connect errors before exiting for systemd restart
 LAST_STATUS_SECS=0
@@ -248,6 +252,43 @@ toast_skip() {
     notify-send -a clipsync -u critical -t 8000 "📱 Photo too large" "$(( $1 / 1048576 )) MB exceeds the $(( MAX_BYTES / 1048576 )) MB cap — not copied" 2>/dev/null || true
 }
 
+# Build a stable key for the current remote clipboard generation.
+remote_gen_key() {
+    if [[ -n "${remote_cc:-}" ]]; then
+        printf 'cc:%s' "$remote_cc"
+    elif [[ -n "${remote_info:-}" ]]; then
+        printf 'info:%s' "$remote_info"
+    else
+        printf 'info:unknown'
+    fi
+}
+
+reset_remote_retry() {
+    EMPTY_RETRY_KEY=""
+    EMPTY_RETRY_COUNT=0
+}
+
+# Bound retries on an unchanged, non-busy remote generation so a settled empty
+# promise (e.g. a 0-byte iOS/Mac rich pasteboard item) skips cleanly instead of
+# wedging all Linux->Mac sync forever in REMOTE-FIRST.
+remote_retry_exhausted() {
+    local key="$1"
+    if [[ "$key" == "$EMPTY_RETRY_KEY" ]]; then
+        EMPTY_RETRY_COUNT=$((EMPTY_RETRY_COUNT + 1))
+    else
+        EMPTY_RETRY_KEY="$key"
+        EMPTY_RETRY_COUNT=1
+    fi
+    (( EMPTY_RETRY_COUNT >= EMPTY_MAX_RETRIES )) || return 1
+    log "WARN mac ${key} returned empty after ${EMPTY_MAX_RETRIES} retries — skipping until Mac clipboard changes"
+    REMOTE_SKIP_KEY="$key"
+    REMOTE_INFO_CACHE="empty"
+    REMOTE_INFO_VALID=1
+    [[ -n "${remote_cc:-}" ]] && REMOTE_CC_CACHE="$remote_cc"
+    reset_remote_retry
+    return 0
+}
+
 went_offline() {
     if (( ONLINE )); then log "$MAC_HOST UNREACHABLE — backing off ${OFFLINE_BACKOFF_SECS}s"; fi
     ONLINE=0
@@ -255,6 +296,8 @@ went_offline() {
     REMOTE_INFO_VALID=0
     FURL_PATH_CACHE=""
     REMOTE_CC_CACHE=""
+    REMOTE_SKIP_KEY=""
+    reset_remote_retry
     write_status offline "${LAST_DIR:-none}" "${LAST_KIND:-none}" "${LAST_BYTES:-0}"
     sleep "$OFFLINE_BACKOFF_SECS"
 }
@@ -377,6 +420,8 @@ while :; do
         if (( remote_busy )); then
             # ucwatch is actively materializing an incoming Universal Clipboard item.
             # Pause briefly and never push Linux->Mac while busy.
+            REMOTE_SKIP_KEY=""
+            reset_remote_retry
             mark_online
             sleep 0.1
             continue
@@ -384,14 +429,32 @@ while :; do
         if [[ $cc_val =~ ^[0-9]+$ && $cc_mtime =~ ^[0-9]+$ && $cc_now =~ ^[0-9]+$ ]] && (( cc_now - cc_mtime <= 6 )); then
             remote_cc=$cc_val
         fi
-        if [[ -n $remote_cc && $remote_cc == "$REMOTE_CC_CACHE" ]] && (( REMOTE_INFO_VALID )) && [[ $last != none ]]; then
+        if [[ -n $remote_cc && -n "$REMOTE_SKIP_KEY" && "$REMOTE_SKIP_KEY" == cc:* && "cc:$remote_cc" != "$REMOTE_SKIP_KEY" ]]; then
+            REMOTE_SKIP_KEY=""
+        fi
+        if [[ -n $remote_cc && "cc:$remote_cc" == "$REMOTE_SKIP_KEY" ]]; then
+            remote_info="empty"; mark_online; remote_ok=1; remote_same=1
+        elif [[ -n $remote_cc && $remote_cc == "$REMOTE_CC_CACHE" ]] && (( REMOTE_INFO_VALID )) && [[ $last != none || "$REMOTE_INFO_CACHE" == "empty" ]]; then
             remote_info=$REMOTE_INFO_CACHE; mark_online; remote_ok=1; remote_same=1
-        elif remote_info=$(remote_kind); then
-            mark_online; remote_ok=1
-        elif (( $? == 42 )); then
-            mark_online
-            sleep 0.1
-            continue
+        else
+            kind_rc=0
+            remote_info=$(remote_kind) || kind_rc=$?
+            if (( kind_rc == 0 )); then
+                mark_online; remote_ok=1
+                if [[ -n "$REMOTE_SKIP_KEY" && "info:$remote_info" == "$REMOTE_SKIP_KEY" && -z "$remote_cc" ]]; then
+                    remote_info="empty"; remote_same=1
+                elif [[ -n "$REMOTE_SKIP_KEY" && "$REMOTE_SKIP_KEY" == info:* && "info:$remote_info" != "$REMOTE_SKIP_KEY" ]]; then
+                    REMOTE_SKIP_KEY=""
+                fi
+            elif (( kind_rc == 42 )); then
+                mark_online
+                if [[ -n "$remote_cc" ]] && remote_retry_exhausted "cc:$remote_cc"; then
+                    remote_info="empty"; remote_ok=1; remote_same=1
+                else
+                    sleep 0.2
+                    continue
+                fi
+            fi
         fi
     fi
 
@@ -499,15 +562,24 @@ while :; do
                 if [[ "$remote_info" == native:utf8 ]]; then
                     text_cmd="\"\$HOME/bin/ucwatch\" --read $remote_cc"
                 fi
-                if read_text "${SSH[@]}" "$text_cmd"; then
+                read_rc=0
+                read_text "${SSH[@]}" "$text_cmd" || read_rc=$?
+                if (( read_rc == 0 )); then
                     remote_clip=$REPLY
                     if (( text_bytes == 0 )) && [[ "$remote_info" == *utf8* ]]; then
                         # A promised text item can temporarily return no bytes.
-                        remote_cache_ok=0
+                        if remote_retry_exhausted "$(remote_gen_key)"; then
+                            remote_cache_ok=1
+                        else
+                            remote_cache_ok=0
+                        fi
                     elif (( text_bytes > MAX_BYTES )); then
+                        reset_remote_retry
                         log "SKIP mac->linux text ${text_bytes}B exceeds ${MAX_BYTES}B cap"
                         remote_applied=1
                     elif (( text_bytes > 0 )); then
+                        reset_remote_retry
+                        REMOTE_SKIP_KEY=""
                         remote_h=$(printf %s "$remote_clip" | hash_stdin)
                         if [[ "$remote_h" != "$last" || "$fresh_apple" == 1 ]]; then
                             if local_matches_hash text "$remote_h"; then
@@ -524,10 +596,14 @@ while :; do
                             fi
                         fi
                     fi
-                    (( remote_cache_ok )) && REMOTE_INFO_CACHE="$remote_info"
-                elif (( $? == 42 )); then
-                    sleep 0.1
-                    continue
+                    (( remote_cache_ok )) && [[ -z "$REMOTE_SKIP_KEY" ]] && REMOTE_INFO_CACHE="$remote_info"
+                elif (( read_rc == 42 )); then
+                    if remote_retry_exhausted "$(remote_gen_key)"; then
+                        remote_cache_ok=1
+                    else
+                        sleep 0.2
+                        continue
+                    fi
                 else
                     remote_cache_ok=0
                     went_offline
@@ -561,6 +637,7 @@ while :; do
         fi
         if (( size > 0 && size <= MAX_BYTES )); then
             local_h=$(hash_stdin < "$LOCAL_IMG_TMP")
+            last=$(last_hash)
             if [[ "$local_h" != "$last" ]]; then
                 if [[ -n "$remote_origin_sha" && "$local_h" == "$remote_origin_sha" ]]; then
                     echo "$local_h" > "$LAST_HASH_FILE"
@@ -594,6 +671,7 @@ while :; do
         if read_text "${WL_PASTE[@]}" --no-newline --type text && (( text_bytes > 0 && text_bytes <= MAX_BYTES )); then
             local_clip=$REPLY
             local_h=$(printf %s "$local_clip" | hash_stdin)
+            last=$(last_hash)
             if [[ "$local_h" != "$last" ]]; then
                 if [[ -n "$remote_origin_sha" && "$local_h" == "$remote_origin_sha" ]]; then
                     echo "$local_h" > "$LAST_HASH_FILE"
