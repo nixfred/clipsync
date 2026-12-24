@@ -60,10 +60,11 @@ TOAST="${TOAST:-1}"                       # notify-send when an image arrives
 SELF_HOST="${CLIPSYNC_HOST_ID:-${HOSTNAME%%.*}}"
 
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/clipsync"
-# Clipboard fingerprints and local image copies stay in RAM, never on disk.
+# Local image copies stay in RAM, never on disk.
 RUN_DIR="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}/clipsync"
 mkdir -p "$STATE_DIR" "$RUN_DIR"
-LAST_HASH_FILE="$RUN_DIR/last.sha"
+# Shared with clipsync-peer, which writes it to stop sync loops: do not move it.
+LAST_HASH_FILE="$STATE_DIR/last.sha"
 STATUS_FILE="$STATE_DIR/status"
 IMG_TMP="$STATE_DIR/remote.png"
 LOCAL_IMG_TMP="$RUN_DIR/local.png"
