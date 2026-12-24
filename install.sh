@@ -29,6 +29,11 @@ if [[ -z "$host" && ! -r "$cfg" ]]; then
     echo "usage: $0 <mac-ssh-host> [--mirror]   (the ssh alias of your Mac, e.g. 'mac')"; exit 64
 fi
 
+# The host ends up in a config file that is read as shell code.
+if [[ -n "$host" && ! "$host" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$ ]]; then
+    echo "✗ not a valid ssh host: $host"; exit 64
+fi
+
 echo "→ checking dependencies"
 missing=()
 for d in wl-copy wl-paste ssh sha256sum basenc timeout systemctl; do command -v "$d" >/dev/null || missing+=("$d"); done

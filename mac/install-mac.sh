@@ -6,7 +6,8 @@
 #   mac/install-mac.sh <ssh-host> --uninstall
 #
 # Requires: Remote Login enabled on the Mac (System Settings > General >
-# Sharing) and key-based SSH to it. Installs ~/bin/uc-pull.sh and
+# Sharing), key-based SSH to it, and swiftc (xcode-select --install). Installs
+# ~/bin/ucwatch, ~/Library/Caches/clipsync (state, mode 0700) and
 # ~/Library/LaunchAgents/com.clipsync.ucpull.plist, bootstrapped into the
 # user's GUI launchd domain (gui/<uid>) so it runs in the Aqua session — the
 # only context in which a pasteboard read wakes Universal Clipboard.
@@ -24,29 +25,27 @@ console=$(ssh -n -o BatchMode=yes "$host" 'stat -f %Su /dev/console')
 echo "  home=$remote_home uid=$uid console-user=$console"
 
 if [[ "$mode" == "--uninstall" ]]; then
-    ssh -n "$host" "launchctl bootout gui/$uid/$label 2>/dev/null; rm -f ~/Library/LaunchAgents/$label.plist ~/bin/uc-pull.sh ~/bin/ucwatch ~/bin/ucwatch.swift; echo removed"
+    ssh -n "$host" "launchctl bootout gui/$uid/$label 2>/dev/null; rm -f ~/Library/LaunchAgents/$label.plist ~/bin/uc-pull.sh ~/bin/ucwatch ~/bin/ucwatch.swift; rm -rf ~/Library/Caches/clipsync; echo removed"
     exit 0
 fi
 
-echo "→ installing agent source"
-ssh -n "$host" 'mkdir -p ~/bin ~/Library/LaunchAgents'
-if ssh -n "$host" 'command -v swiftc >/dev/null 2>&1'; then
-    scp -q "$here/ucwatch.swift" "$host:$remote_home/bin/ucwatch.swift"
-    echo "→ compiling ucwatch on $host from source"
-    ssh -n "$host" 'nice -n 10 swiftc -O ~/bin/ucwatch.swift -o ~/bin/ucwatch.new && mv -f ~/bin/ucwatch.new ~/bin/ucwatch && chmod +x ~/bin/ucwatch'
-    program="$remote_home/bin/ucwatch"
-    desc="polls NSPasteboard.changeCount every 0.25s, guards writes, materializes on change, read-only"
-else
-    scp -q "$here/uc-pull.sh" "$host:$remote_home/bin/uc-pull.sh"
-    ssh -n "$host" 'chmod +x ~/bin/uc-pull.sh'
-    program="$remote_home/bin/uc-pull.sh"
-    desc="fallback shell poller (install Xcode Command Line Tools for swiftc/ucwatch)"
+if ! ssh -n "$host" 'xcode-select -p >/dev/null 2>&1 && command -v swiftc >/dev/null 2>&1'; then
+    echo "✗ swiftc not found on $host. On the Mac run: xcode-select --install"
+    echo "  (there is no fallback: without ucwatch, passwords could not be recognized)"
+    exit 69
 fi
+
+echo "→ installing agent source"
+ssh -n "$host" 'mkdir -p ~/bin ~/Library/LaunchAgents ~/Library/Caches/clipsync && chmod 700 ~/Library/Caches/clipsync'
+scp -q "$here/ucwatch.swift" "$host:$remote_home/bin/ucwatch.swift"
+echo "→ compiling ucwatch on $host from source"
+ssh -n "$host" 'nice -n 10 swiftc -O ~/bin/ucwatch.swift -o ~/bin/ucwatch.new && mv -f ~/bin/ucwatch.new ~/bin/ucwatch && chmod +x ~/bin/ucwatch'
+program="$remote_home/bin/ucwatch"
 
 # Render the plist locally and scp it. (Never pipe a heredoc through `ssh -n`:
 # -n starves stdin and you get a 0-byte plist.)
 tmp=$(mktemp)
-sed "s|__PROGRAM__|$program|" "$here/com.clipsync.ucpull.plist.template" > "$tmp"
+sed -e "s|__PROGRAM__|$program|" -e "s|__STATE_DIR__|$remote_home/Library/Caches/clipsync|" "$here/com.clipsync.ucpull.plist.template" > "$tmp"
 scp -q "$tmp" "$host:$remote_home/Library/LaunchAgents/$label.plist"
 rm -f "$tmp"
 ssh -n "$host" "plutil -lint ~/Library/LaunchAgents/$label.plist >/dev/null"
@@ -57,7 +56,7 @@ ssh -n "$host" "launchctl bootout gui/$uid/$label 2>/dev/null; launchctl enable 
 sleep 2
 state=$(ssh -n "$host" "launchctl print gui/$uid/$label 2>/dev/null | awk '/state =/ {print \$3; exit}'")
 if [[ "$state" == "running" ]]; then
-    echo "✓ $label running on $host ($desc)"
+    echo "✓ $label running on $host"
 else
     echo "✗ agent not running (state='$state'). Check: ssh $host 'launchctl print gui/$uid/$label'"
     exit 1

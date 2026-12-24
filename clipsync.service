@@ -10,6 +10,8 @@ PartOf=graphical-session.target
 ExecStart=%h/.local/bin/clipsync
 Restart=on-failure
 RestartSec=10
+# Missing config or dependency: retrying cannot help.
+RestartPreventExitStatus=78 69
 
 [Install]
 WantedBy=graphical-session.target

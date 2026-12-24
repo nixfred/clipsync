@@ -7,6 +7,6 @@
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>StandardOutPath</key><string>/dev/null</string>
-    <key>StandardErrorPath</key><string>/tmp/ucwatch.err</string>
+    <key>StandardErrorPath</key><string>__STATE_DIR__/ucwatch.err</string>
 </dict>
 </plist>
