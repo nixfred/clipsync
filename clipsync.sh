@@ -68,6 +68,11 @@ LAST_HASH_FILE="$STATE_DIR/last.sha"
 STATUS_FILE="$STATE_DIR/status"
 IMG_TMP="$STATE_DIR/remote.png"
 LOCAL_IMG_TMP="$RUN_DIR/local.png"
+LOCAL_STAMP_FILE="$RUN_DIR/local.stamp"
+STAMP_WATCHER_PID=""
+LAST_HANDLED_STAMP_MS=0
+SELF_WL_COPY_MS=0
+STAMP_DEBOUNCE_MS=2000
 REMOTE_INFO_CACHE=""
 REMOTE_INFO_VALID=0
 FURL_PATH_CACHE=""   # furl fingerprint = the file PATH (unique per UC copy), NOT the info length
@@ -192,6 +197,75 @@ local_clip_ms() {
     else
         echo 0
     fi
+}
+
+# Watch Wayland selection changes so re-copying the exact same content on Linux
+# still refreshes the Mac pasteboard (and Apple's 2-minute Universal Clipboard
+# advertisement window). Drains stdin to /dev/null and stores only a timestamp.
+stop_stamp_watcher() {
+    if [[ -n "${STAMP_WATCHER_PID:-}" ]]; then
+        kill "$STAMP_WATCHER_PID" 2>/dev/null || true
+        wait "$STAMP_WATCHER_PID" 2>/dev/null || true
+        STAMP_WATCHER_PID=""
+    fi
+}
+
+start_stamp_watcher() {
+    stop_stamp_watcher
+    [[ -n "${WAYLAND_DISPLAY:-}" ]] || return 0
+    rm -f "$LOCAL_STAMP_FILE" "${LOCAL_STAMP_FILE}.tmp"
+    SELF_WL_COPY_MS=$(date +%s%3N)
+    wl-paste --watch sh -c 'date +%s%3N > "$1.tmp" && mv -f "$1.tmp" "$1"; cat >/dev/null' _ "$LOCAL_STAMP_FILE" >/dev/null 2>&1 &
+    STAMP_WATCHER_PID=$!
+}
+
+trap stop_stamp_watcher EXIT
+
+local_stamp_ms() {
+    local v
+    v=$(cat "$LOCAL_STAMP_FILE" 2>/dev/null || true)
+    if [[ "$v" =~ ^[0-9]{13,}$ ]]; then
+        echo "$v"
+    else
+        echo 0
+    fi
+}
+
+last_sha_mtime_ms() {
+    local s
+    s=$(stat -c %Y "$LAST_HASH_FILE" 2>/dev/null || echo 0)
+    if [[ "$s" =~ ^[0-9]+$ ]] && (( s > 0 )); then
+        echo $(( s * 1000 ))
+    else
+        echo 0
+    fi
+}
+
+mark_local_stamp_handled() {
+    local st now_ms
+    st=$(local_stamp_ms)
+    now_ms=$(date +%s%3N)
+    (( st > LAST_HANDLED_STAMP_MS )) && LAST_HANDLED_STAMP_MS=$st
+    (( now_ms > LAST_HANDLED_STAMP_MS )) && LAST_HANDLED_STAMP_MS=$now_ms
+}
+
+# True when a fresh local Wayland copy happened that was NOT caused by our own
+# mac->linux wl-copy, startup's initial --watch fire, or a peer delivery that
+# updated last.sha right before wl-copy.
+is_fresh_local_copy() {
+    local st mtime_ms
+    st=$(local_stamp_ms)
+    (( st > 0 && st > LAST_HANDLED_STAMP_MS )) || return 1
+    if (( st <= SELF_WL_COPY_MS + STAMP_DEBOUNCE_MS )); then
+        LAST_HANDLED_STAMP_MS=$st
+        return 1
+    fi
+    mtime_ms=$(last_sha_mtime_ms)
+    if (( mtime_ms > 0 && st <= mtime_ms + STAMP_DEBOUNCE_MS )); then
+        LAST_HANDLED_STAMP_MS=$st
+        return 1
+    fi
+    return 0
 }
 
 # Check whether the live local clipboard already holds a given hash (prevents
@@ -347,6 +421,7 @@ ferry_furl() {
         return 0
     fi
     if wl-copy --type image/png < "$part"; then
+        SELF_WL_COPY_MS=$(date +%s%3N)
         mv -f "$part" "$IMG_TMP"
         echo "$remote_h" > "$LAST_HASH_FILE"
         record 'mac->linux' image "$size"
@@ -362,6 +437,7 @@ ferry_furl() {
 
 log "clipsync started (mac=$MAC_HOST poll=${POLL_SECS}s max_edge=${MAX_EDGE} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-unset})"
 write_status connecting none none 0
+start_stamp_watcher
 
 while :; do
     TICKS=$((TICKS + 1))
@@ -379,6 +455,7 @@ while :; do
                 if [[ -n "$new_wd" && "$new_wd" != "${WAYLAND_DISPLAY:-}" && -S "${XDG_RUNTIME_DIR:-/run/user/$UID}/$new_wd" ]]; then
                     log "INFO adopting refreshed WAYLAND_DISPLAY=$new_wd (was ${WAYLAND_DISPLAY:-unset})"
                     export WAYLAND_DISPLAY="$new_wd"
+                    start_stamp_watcher
                     if local_types=$("${WL_PASTE[@]}" --list-types 2>"$STATE_DIR/.wlerr"); then
                         WL_ERR_COUNT=0
                     else
@@ -553,6 +630,7 @@ while :; do
                                 REMOTE_INFO_CACHE="$remote_info"
                                 remote_applied=1
                             elif wl-copy --type image/png < "$part"; then
+                                SELF_WL_COPY_MS=$(date +%s%3N)
                                 mv -f "$part" "$IMG_TMP"
                                 echo "$remote_h" > "$LAST_HASH_FILE"
                                 record 'mac->linux' image "$size"
@@ -611,6 +689,7 @@ while :; do
                                 echo "$remote_h" > "$LAST_HASH_FILE"
                                 remote_applied=1
                             elif printf %s "$remote_clip" | wl-copy --type text/plain; then
+                                SELF_WL_COPY_MS=$(date +%s%3N)
                                 echo "$remote_h" > "$LAST_HASH_FILE"
                                 record 'mac->linux' text "$text_bytes"
                                 log "mac->linux text"
@@ -648,7 +727,12 @@ while :; do
     fi
 
     # ---------- 2. Local (Linux) side ----------
+    fresh_local=0
+    if is_fresh_local_copy; then
+        fresh_local=1
+    fi
     if is_sensitive "${local_types:-}"; then
+        (( fresh_local )) && mark_local_stamp_handled
         :   # a password manager's copy stays on this machine
     elif [[ "${local_types:-}" == *image/png* ]]; then
         # The PNG is read in full every tick, so one that will not read (a lazy
@@ -665,8 +749,9 @@ while :; do
         if (( size > 0 && size <= MAX_BYTES )); then
             local_h=$(hash_stdin < "$LOCAL_IMG_TMP")
             last=$(last_hash)
-            if [[ "$local_h" != "$last" ]]; then
+            if [[ "$local_h" != "$last" || "$fresh_local" == 1 ]]; then
                 if local_became_sensitive; then
+                    mark_local_stamp_handled
                     sleep "$POLL_SECS"
                     continue
                 fi
@@ -674,9 +759,14 @@ while :; do
                 new_cc=$(push_png_to_mac < "$LOCAL_IMG_TMP") || rc=$?
                 if (( rc == 0 )); then
                     echo "$local_h" > "$LAST_HASH_FILE"
+                    mark_local_stamp_handled
                     mark_online
                     record 'linux->mac' image "$size"
-                    log "linux->mac image ${size}B"
+                    if [[ "$local_h" == "$last" ]]; then
+                        log "linux->mac image ${size}B (recopy)"
+                    else
+                        log "linux->mac image ${size}B"
+                    fi
                     track_push "$new_cc"
                 elif (( rc == 42 )); then
                     log "linux->mac image deferred (Mac/iPhone clipboard changed concurrently)"
@@ -698,8 +788,9 @@ while :; do
             local_clip=$REPLY
             local_h=$(printf %s "$local_clip" | hash_stdin)
             last=$(last_hash)
-            if [[ "$local_h" != "$last" ]]; then
+            if [[ "$local_h" != "$last" || "$fresh_local" == 1 ]]; then
                 if local_became_sensitive; then
+                    mark_local_stamp_handled
                     sleep "$POLL_SECS"
                     continue
                 fi
@@ -707,9 +798,14 @@ while :; do
                 new_cc=$(printf %s "$local_clip" | push_text_to_mac) || rc=$?
                 if (( rc == 0 )); then
                     echo "$local_h" > "$LAST_HASH_FILE"
+                    mark_local_stamp_handled
                     mark_online
                     record 'linux->mac' text "$text_bytes"
-                    log "linux->mac text"
+                    if [[ "$local_h" == "$last" ]]; then
+                        log "linux->mac text (recopy)"
+                    else
+                        log "linux->mac text"
+                    fi
                     track_push "$new_cc"
                 elif (( rc == 42 )); then
                     log "linux->mac text deferred (Mac/iPhone clipboard changed concurrently)"
